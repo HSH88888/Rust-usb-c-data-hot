@@ -16,8 +16,24 @@ use crate::ipv4::{PROTO_TCP, PROTO_UDP};
 
 pub const HEADER_LEN: usize = 8;
 pub const TRAILER_LEN: usize = 2;
-/// 한 프레임 페이로드의 최대 크기(MTU 1500 을 담을 수 있게).
-pub const MAX_PAYLOAD: usize = 1600;
+/// 한 프레임 페이로드의 최대 크기 — 32KB.
+///
+/// 예전에는 MTU 1500 을 담는 1600 이었다. 그러면 중계 스레드가 1400바이트마다
+/// 프레임을 하나씩 만들고 `Mutex` 잠금 + `flush()` 를 그만큼 반복해야 해서
+/// 속도가 USB 대역폭이 아니라 잠금 횟수에 묶였다. 길이 필드는 `u16`(최대 65535)이라
+/// 32768 은 그대로 들어간다.
+pub const MAX_PAYLOAD: usize = 32 * 1024;
+
+/// 프레임 형식 판(HELLO 페이로드 첫 바이트).
+///
+/// * 1 — 1600바이트 프레임까지(≤ v1.0.2)
+/// * 2 — 32768바이트 프레임까지(v1.0.3~)
+///
+/// 상대가 어느 판인지 모르면 1로 본다 — 그래야 구버전 폰과 이어도 프레임이 잘리지 않는다.
+pub const PROTO_VER: u8 = 2;
+
+/// 구버전(프로토콜 1) 상대에게 보낼 때의 프레임 페이로드 상한.
+pub const LEGACY_PAYLOAD: usize = 1600;
 
 pub mod msg {
     /// 링크 인사: payload = [ver, role]
@@ -195,7 +211,7 @@ fn read_fully<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 // --- 메시지별 페이로드 도우미 -------------------------------------------
 
 pub fn hello_payload(role: u8) -> [u8; 2] {
-    [1, role]
+    [PROTO_VER, role]
 }
 
 pub fn open_payload(dst: [u8; 4], port: u16) -> [u8; 6] {
@@ -314,5 +330,40 @@ mod tests {
         stream.extend_from_slice(&[0u8; 8]);
         let mut r = FrameReader::new(&stream[..]);
         assert!(r.read_frame().is_err());
+    }
+
+    #[test]
+    fn max_payload_frame_roundtrip() {
+        // 32KB 한 프레임이 그대로 인코딩·디코딩된다(u16 길이 필드 범위 안).
+        let payload: Vec<u8> = (0..MAX_PAYLOAD).map(|i| (i % 251) as u8).collect();
+        let f = Frame::new(msg::TCP_DATA, 42, &payload);
+        let mut buf = Vec::new();
+        f.encode(&mut buf);
+        assert_eq!(buf.len(), HEADER_LEN + MAX_PAYLOAD + TRAILER_LEN);
+        let back = decode(&buf).unwrap();
+        assert_eq!(back.payload, payload);
+
+        // 스트림 리더로도 같은 크기가 온전히 나온다.
+        let mut r = FrameReader::new(&buf[..]);
+        let g = r.read_frame().unwrap().unwrap();
+        assert_eq!(g.payload.len(), MAX_PAYLOAD);
+        assert_eq!(g.payload, payload);
+    }
+
+    #[test]
+    fn length_just_over_max_is_rejected() {
+        // MAX_PAYLOAD + 1 은 프레임 경계를 믿을 수 없으므로 거부한다.
+        let mut buf = vec![msg::TCP_DATA, 0];
+        buf.extend_from_slice(&((MAX_PAYLOAD + 1) as u16).to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.resize(HEADER_LEN + MAX_PAYLOAD + 1 + TRAILER_LEN, 0);
+        assert_eq!(decode(&buf), Err(FrameError::BadLength));
+    }
+
+    #[test]
+    fn hello_payload_carries_proto_version() {
+        let p = hello_payload(ROLE_CLIENT);
+        assert_eq!(p[0], PROTO_VER);
+        assert_eq!(p[1], ROLE_CLIENT);
     }
 }

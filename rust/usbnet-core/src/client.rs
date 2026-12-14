@@ -660,6 +660,9 @@ fn handle_frame(
             }
         }
         msg::HELLO => {
+            if let Some(&ver) = f.payload.first() {
+                stats.peer_ver.store(ver, Ordering::Relaxed);
+            }
             if let Some(&role) = f.payload.get(1) {
                 stats.peer_role.store(role, Ordering::Relaxed);
                 log.line(&format!(
@@ -674,6 +677,9 @@ fn handle_frame(
             out_f.push(Frame::new(msg::HELLO_ACK, 0, &frame::hello_payload(frame::ROLE_CLIENT)));
         }
         msg::HELLO_ACK => {
+            if let Some(&ver) = f.payload.first() {
+                stats.peer_ver.store(ver, Ordering::Relaxed);
+            }
             if let Some(&role) = f.payload.get(1) {
                 stats.peer_role.store(role, Ordering::Relaxed);
             }

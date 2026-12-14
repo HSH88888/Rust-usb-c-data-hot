@@ -18,8 +18,8 @@ JDK=${JAVA_HOME:-/workspace/toolchain/jdk17}
 CARGO_BIN=${CARGO_HOME:-/workspace/.cargo}/bin
 NDK_LD="$SDK/ndk/aarch64-linux-android26-clang.sh"
 
-VERSION=1.0.2
-VCODE=3
+VERSION=1.0.3
+VCODE=4
 KS=${KS:-$ROOT/usbnet.jks}
 KS_PASS=${KS_PASS:-usbnet2026}
 KS_ALIAS=${KS_ALIAS:-usbnet}

@@ -95,10 +95,58 @@ public final class UsbLink {
     /** 로그 한 줄 최대 길이 — 줄바꿈 없이 흘러오는 출력에서 화면이 멈추지 않게 한다. */
     private static final int LOG_LINE_MAX = 500;
 
+    /** USB 송수신 버퍼 — 한 번에 크게 옮겨 프레임·flush 횟수를 줄인다(Rust 코어는 32KB 프레임까지 받는다). */
+    private static final int PUMP_BUF = 65536;
+
+    /** 끊김 뒤 자동 재연결 간격과 횟수(1초 × 30 = 약 30초까지 다시 찾는다). */
+    private static final long RECONNECT_DELAY_MS = 1000L;
+    private static final int RECONNECT_MAX_TRIES = 30;
+
+    /** 사용자가 순서를 헷갈리지 않게 항상 같은 문장으로 보여 준다. */
+    static final String ORDER_STEP1 = "① 양쪽 폰에서 [인터넷 주기] / [인터넷 받기] 선택";
+    static final String ORDER_STEP2 = "② USB-C 케이블 연결";
+
     private final Object stateLock = new Object();
     private int state = ST_IDLE;
     /** 권한 응답을 기다리는 대상 키(같은 대상에 두 번 요청하지 않는다). */
     private String permKey;
+
+    /** 자동 재연결 진행 상태. */
+    private int reconnectTries;
+    private boolean reconnectScheduled;
+    /**
+     * 케이블이 물리적으로 뽑힌 상태.
+     *
+     * <p>이때는 1초마다 connect() 를 다시 부르지 않는다 — 꽂을 때 오는 연결 이벤트가
+     * 곧바로 시작하므로, 케이블을 다시 꽂으면 자동으로 이어진다.</p>
+     */
+    private volatile boolean physicallyDetached;
+
+    /** 끊김 뒤 스스로 다시 붙는 재시도(1초 간격). */
+    private final Runnable reconnectTask = new Runnable() {
+        @Override
+        public void run() {
+            reconnectScheduled = false;
+            if (!running || chan != null) {
+                reconnectTries = 0;
+                return;
+            }
+            if (physicallyDetached) {
+                reconnectTries = 0;
+                return; // 연결 이벤트를 기다린다.
+            }
+            if (reconnectTries >= RECONNECT_MAX_TRIES) {
+                reconnectTries = 0;
+                setStatus("자동 재연결을 멈췄습니다 — " + ORDER_STEP1 + " → " + ORDER_STEP2);
+                return;
+            }
+            reconnectTries++;
+            connect(true); // 조용히 시도(같은 대기 안내를 1초마다 로그에 쌓지 않는다)
+            if (running && chan == null) {
+                scheduleReconnect(null);
+            }
+        }
+    };
 
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
@@ -114,6 +162,7 @@ public final class UsbLink {
                 case UsbManager.ACTION_USB_DEVICE_ATTACHED: {
                     UsbDevice dev = deviceOf(intent);
                     onNote("USB 기기 연결됨: " + describe(dev));
+                    physicallyDetached = false;
                     if (dev != null) {
                         tryAttachDevice(dev);
                     }
@@ -123,6 +172,8 @@ public final class UsbLink {
                     UsbDevice dev = deviceOf(intent);
                     onNote("USB 기기 분리됨");
                     if (chan != null) {
+                        // 쓰고 있던 링크가 빠졌다 — 자동 재시도 대신 다시 꽂히기를 기다린다.
+                        physicallyDetached = true;
                         down("USB 기기가 분리되었습니다");
                     } else if (dev != null) {
                         connect();
@@ -132,6 +183,7 @@ public final class UsbLink {
                 case UsbManager.ACTION_USB_ACCESSORY_ATTACHED: {
                     UsbAccessory acc = accessoryOf(intent);
                     onNote("USB 액세서리 연결됨");
+                    physicallyDetached = false;
                     if (acc != null) {
                         tryOpenAccessory(acc);
                     } else {
@@ -142,6 +194,7 @@ public final class UsbLink {
                 }
                 case UsbManager.ACTION_USB_ACCESSORY_DETACHED:
                     onNote("USB 액세서리 분리됨");
+                    physicallyDetached = true;
                     down("USB 액세서리가 분리되었습니다");
                     break;
                 default:
@@ -176,7 +229,9 @@ public final class UsbLink {
         if (!startEngine(tunFd)) {
             return;
         }
+        physicallyDetached = false;
         registerReceivers();
+        onNote("연결 순서 — " + ORDER_STEP1 + " → " + ORDER_STEP2);
         connect();
     }
 
@@ -216,6 +271,10 @@ public final class UsbLink {
 
     public void stop() {
         running = false;
+        main.removeCallbacks(reconnectTask);
+        reconnectScheduled = false;
+        reconnectTries = 0;
+        physicallyDetached = false;
         unregisterReceivers();
         if (chan != null) {
             chan.close();
@@ -338,6 +397,13 @@ public final class UsbLink {
 
     /** 지금 붙어 있는 USB 를 찾아 연결을 시도한다. */
     public void connect() {
+        connect(false);
+    }
+
+    /**
+     * @param quiet 자동 재연결처럼, 같은 대기 안내를 1초마다 로그에 쌓지 않을 때 true
+     */
+    private void connect(boolean quiet) {
         if (!beginAttempt()) {
             return; // 이미 연결됐거나 다른 경로가 연결을 진행 중이다.
         }
@@ -373,7 +439,21 @@ public final class UsbLink {
             onNote("USB 목록 조회 실패: " + e);
         }
         endAttempt();
-        setStatus("USB-C 케이블을 기다리는 중");
+        if (!quiet) {
+            setStatus("USB-C 케이블을 기다리는 중 — " + ORDER_STEP1 + " → " + ORDER_STEP2);
+        }
+    }
+
+    /** 끊김 뒤 1초 있다가 다시 붙어 본다(중복 시도는 beginAttempt 가드가 막는다). */
+    private void scheduleReconnect(String why) {
+        if (!running || chan != null || reconnectScheduled) {
+            return;
+        }
+        reconnectScheduled = true;
+        if (why != null) {
+            onNote(why);
+        }
+        main.postDelayed(reconnectTask, RECONNECT_DELAY_MS);
     }
 
     /** beginAttempt() 를 이미 잡은 상태에서 기기 종류에 맞는 열기를 고른다. */
@@ -518,7 +598,7 @@ public final class UsbLink {
             onNote("USB 목록 조회 실패: " + e);
         }
         if (attempt >= 20) {
-            setStatus("상대 폰이 액세서리로 바뀌지 않았습니다");
+            setStatus("상대 폰이 액세서리로 바뀌지 않았습니다 — " + ORDER_STEP1 + " → " + ORDER_STEP2);
             endAttempt();
             return;
         }
@@ -641,20 +721,25 @@ public final class UsbLink {
     private void startPumps(UsbChan c, String how) {
         chan = c;
         markUp();
+        // 붙었으니 재연결 예약·횟수를 지운다.
+        main.removeCallbacks(reconnectTask);
+        reconnectScheduled = false;
+        reconnectTries = 0;
+        physicallyDetached = false;
         linkName = how;
         onNote(how);
         listener.onUsbUp(how);
 
         Thread in = new Thread(() -> {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[PUMP_BUF];
             try {
                 while (running && chan == c) {
                     int n = c.read(buf, buf.length);
                     if (n < 0) {
-                        continue; // 타임아웃: 계속 기다린다
+                        continue; // 타임아웃·zero-length packet: 계속 기다린다
                     }
                     if (n == 0) {
-                        break;
+                        break; // 닫힌 경우에만 0 이 온다
                     }
                     OutputStream out = toNative;
                     if (out == null) {
@@ -674,7 +759,7 @@ public final class UsbLink {
         }, "usbnet-usb-in");
 
         Thread out = new Thread(() -> {
-            byte[] buf = new byte[16384];
+            byte[] buf = new byte[PUMP_BUF];
             try {
                 while (running && chan == c) {
                     InputStream src = fromNative;
@@ -711,6 +796,15 @@ public final class UsbLink {
         linkName = "";
         onNote(reason);
         listener.onUsbDown(reason);
+        if (!running) {
+            return; // 사용자가 중지했다 — 다시 붙이지 않는다.
+        }
+        if (physicallyDetached) {
+            setStatus("케이블이 뽑혔습니다 — " + ORDER_STEP2 + " 하면 자동으로 이어집니다");
+        } else {
+            // 케이블은 그대로인데 스트림만 끊긴 경우(0바이트·일시 오류) — 스스로 다시 붙는다.
+            scheduleReconnect("연결이 끊겨 1초 뒤 자동으로 다시 연결합니다");
+        }
     }
 
     private void onNote(String line) {
@@ -816,26 +910,42 @@ public final class UsbLink {
         @Override
         int read(byte[] buf, int len) {
             if (closed) {
-                return 0;
+                return 0; // 닫힘 = 끊김. 이것만 0 이다.
             }
             int n = conn.bulkTransfer(in, buf, 0, len, 500);
-            return n < 0 ? -1 : n;
+            // bulkTransfer 는 타임아웃에 -1, zero-length packet(ZLP)에 0 을 준다.
+            //
+            // 예전에는 0 을 그대로 넘겨 pumpIn 이 "스트림이 닫혔다"고 오해해 연결을 닫아 버렸다.
+            // ZLP 는 케이블이 살아 있다는 신호일 뿐이므로 -1(기다림)로 돌려준다.
+            return n <= 0 ? -1 : n;
         }
 
         @Override
         void write(byte[] buf, int off, int len) throws IOException {
             int sent = 0;
-            int guard = 0;
-            while (sent < len && !closed) {
+            int idle = 0;
+            while (sent < len) {
+                if (closed) {
+                    throw new IOException("USB 채널이 닫혔습니다");
+                }
                 int n = conn.bulkTransfer(out, buf, off + sent, len - sent, 2000);
-                if (n <= 0) {
-                    guard++;
-                    if (guard > 5) {
-                        throw new IOException("bulk 전송 실패");
-                    }
+                if (n > 0) {
+                    sent += n;
+                    idle = 0;
                     continue;
                 }
-                sent += n;
+                // 일시적인 -1(타임아웃)·0(ZLP) — 잠깐 쉬었다 다시 보낸다.
+                // 바로 포기하면 화면이 "송신 중단"으로 끊긴 것처럼 보인다.
+                idle++;
+                if (idle > 10) {
+                    throw new IOException("bulk 전송 실패");
+                }
+                try {
+                    Thread.sleep(2L * idle);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("USB 송신 중단됨", e);
+                }
             }
         }
 

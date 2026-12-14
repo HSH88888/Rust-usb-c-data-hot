@@ -465,6 +465,28 @@ fn hello_sets_peer_role_on_both_sides() {
 }
 
 #[test]
+fn hello_agrees_on_frame_protocol() {
+    // 양쪽이 프레임 형식 판을 주고받아야 서버가 32KB 프레임을 쓸지 정할 수 있다.
+    let h = Harness::new();
+    let want = usbnet::frame::PROTO_VER;
+    let mut ok = false;
+    for _ in 0..100 {
+        thread::sleep(Duration::from_millis(20));
+        if h.client_stats.snapshot().peer_ver == want
+            && h.server_stats.snapshot().peer_ver == want
+        {
+            ok = true;
+            break;
+        }
+    }
+    assert!(
+        ok,
+        "서로의 프로토콜 판(v{want})을 알아야 한다 (log: {})",
+        h.log.joined()
+    );
+}
+
+#[test]
 fn frames_survive_byte_stream() {
     // 프레이밍이 실제 스트림에서 여러 프레임을 순서대로 복원하는지.
     let (mut w, b) = UnixStream::pair().expect("pair");

@@ -18,8 +18,22 @@ use crate::log::Log;
 use crate::stats::Stats;
 use crate::util::fmt_ip;
 
-/// 한 프레임에 담는 최대 바이트(MTU 1500 - IP 20 - TCP 20 = 1460, 여유를 둔다).
-const MAX_CHUNK: usize = 1400;
+/// 한 프레임에 담는 최대 바이트 — 32KB(프로토콜 2 상대).
+///
+/// 예전에는 1400 이었다. 그러면 `Mutex` 잠금·`flush()` 가 1.4KB 마다 한 번씩 일어나
+/// 작은 파일 하나 받는 데도 잠금이 수천 번 일어났다.
+const MAX_CHUNK: usize = 32 * 1024;
+
+/// 구버전(프로토콜 1) 상대에게 쓸 프레임 크기 — 1600바이트 프레임까지만 받는다.
+const LEGACY_CHUNK: usize = 1400;
+
+fn chunk_for(stats: &Stats) -> usize {
+    if stats.peer_ver.load(Ordering::Relaxed) >= frame::PROTO_VER {
+        MAX_CHUNK
+    } else {
+        LEGACY_CHUNK
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct ServerConfig {
@@ -132,6 +146,7 @@ impl Server {
                         }
                     ));
                 }
+                self.note_peer_version(f);
                 let _ = self
                     .link
                     .send(msg::HELLO_ACK, 0, &frame::hello_payload(frame::ROLE_SERVER));
@@ -140,6 +155,7 @@ impl Server {
                 if let Some(&role) = f.payload.get(1) {
                     self.stats.peer_role.store(role, Ordering::Relaxed);
                 }
+                self.note_peer_version(f);
             }
             _ => {}
         }
@@ -168,6 +184,30 @@ impl Server {
     }
 
     // -- 내부 --------------------------------------------------------------
+
+    /// HELLO/HELLO_ACK 의 첫 바이트(프로토콜 판)를 기록하고, 판이 처음 드러날 때 한 줄 남긴다.
+    ///
+    /// 이 값으로 프레임 크기를 고른다 — 구버전 폰(≤ v1.0.2)은 1600바이트가 넘는 프레임을
+    /// `frame length out of range` 로 거부하며 링크를 끊어 버리기 때문이다.
+    fn note_peer_version(&self, f: &Frame) {
+        let Some(&ver) = f.payload.first() else { return };
+        let prev = self.stats.peer_ver.swap(ver, Ordering::Relaxed);
+        if prev != ver {
+            self.log.line(&format!(
+                "상대 프로토콜 v{ver} — {}",
+                if ver >= frame::PROTO_VER {
+                    "32KB 프레임"
+                } else {
+                    "1.4KB 프레임(구버전 호환)"
+                }
+            ));
+        }
+    }
+
+    /// 지금 상대에게 쓸 프레임 크기(단위 바이트).
+    pub fn chunk_size(&self) -> usize {
+        chunk_for(&self.stats)
+    }
 
     fn contains(&self, id: u32) -> bool {
         self.sessions.lock().map(|s| s.contains_key(&id)).unwrap_or(false)
@@ -254,15 +294,17 @@ impl Server {
             let s2 = sessions.clone();
             let st2 = stats.clone();
             let reader_thread = std::thread::spawn(move || {
-                let mut buf = vec![0u8; 16 * 1024];
+                let mut buf = vec![0u8; 64 * 1024];
                 let mut reader = reader;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            // 프레임 하나가 USB MTU 를 넘지 않게 나눠 보낸다(잘림 방지).
-                            for chunk in buf[..n].chunks(MAX_CHUNK) {
-                                if l2.send(msg::TCP_DATA, id, chunk).is_err() {
+                            // 한 프레임이 상대가 받을 수 있는 크기를 넘지 않게 나눠 보낸다.
+                            // (줄이면 프레임·잠금·flush 횟수가 늘어 전체 속도가 떨어진다)
+                            let chunk = chunk_for(&st2);
+                            for part in buf[..n].chunks(chunk) {
+                                if l2.send(msg::TCP_DATA, id, part).is_err() {
                                     return;
                                 }
                             }
@@ -372,5 +414,26 @@ impl Server {
                 stats.conns.store(map.len() as i32, Ordering::Relaxed);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_size_follows_peer_protocol_version() {
+        let stats = Stats::new();
+        // 아직 상대 판을 모르면 구버전으로 본다(1600바이트 프레임이 안전).
+        assert_eq!(chunk_for(&stats), LEGACY_CHUNK);
+        stats.peer_ver.store(1, Ordering::Relaxed);
+        assert_eq!(chunk_for(&stats), LEGACY_CHUNK);
+        // 프로토콜 2 상대에게는 32KB 프레임.
+        stats.peer_ver.store(frame::PROTO_VER, Ordering::Relaxed);
+        assert_eq!(chunk_for(&stats), MAX_CHUNK);
+        assert_eq!(MAX_CHUNK, 32 * 1024);
+        // 프레임 상한 안에 들어간다(길이 필드 u16).
+        assert!(MAX_CHUNK <= frame::MAX_PAYLOAD);
+        assert!(frame::MAX_PAYLOAD <= u16::MAX as usize);
     }
 }

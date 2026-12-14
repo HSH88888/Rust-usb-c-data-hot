@@ -23,6 +23,8 @@ pub struct Stats {
     pub link: AtomicU8,
     /// 상대 폰의 역할(0=서버, 1=클라이언트, 255=모름)
     pub peer_role: AtomicU8,
+    /// 상대가 알려 준 프레임 형식 판(HELLO 첫 바이트, 0 = 아직 모름)
+    pub peer_ver: AtomicU8,
     pub tcp_open: AtomicU64,
     pub udp_open: AtomicU64,
     /// 열지 못한 연결
@@ -54,6 +56,7 @@ impl Stats {
             rtt_ms: self.rtt_ms.load(Ordering::Relaxed),
             link: self.link.load(Ordering::Relaxed),
             peer_role: self.peer_role.load(Ordering::Relaxed),
+            peer_ver: self.peer_ver.load(Ordering::Relaxed),
             tcp_open: self.tcp_open.load(Ordering::Relaxed),
             udp_open: self.udp_open.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
@@ -71,6 +74,7 @@ pub struct Snapshot {
     pub rtt_ms: u32,
     pub link: u8,
     pub peer_role: u8,
+    pub peer_ver: u8,
     pub tcp_open: u64,
     pub udp_open: u64,
     pub failed: u64,

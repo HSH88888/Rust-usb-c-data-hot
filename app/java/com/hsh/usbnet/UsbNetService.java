@@ -119,7 +119,9 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         running = true;
         // 액세서리로 이미 붙어 있으면 begin() 안에서 connect() 가 바로 잡는다.
         link.begin(newRole, tunFd);
-        updateNotification(newRole == ROLE_CLIENT ? "인터넷 받는 중" : "인터넷 주는 중");
+        AppLog.add("연결 순서 — " + UsbLink.ORDER_STEP1 + " → " + UsbLink.ORDER_STEP2);
+        updateNotification((newRole == ROLE_CLIENT ? "인터넷 받는 중" : "인터넷 주는 중")
+                + " — " + UsbLink.ORDER_STEP2);
     }
 
     private ParcelFileDescriptor establishVpn() {
@@ -196,7 +198,8 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     public void onUsbDown(String reason) {
         usbStatus = "미연결";
         lastError = reason;
-        updateNotification("USB 연결 끊김");
+        // 케이블은 그대로인데 끊긴 경우 UsbLink 가 1초 뒤 스스로 다시 붙는다.
+        updateNotification("USB 연결 끊김 — 자동 재연결 중 · " + UsbLink.ORDER_STEP2);
     }
 
     @Override

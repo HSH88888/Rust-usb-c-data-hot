@@ -40,6 +40,8 @@ public class MainActivity extends Activity {
     private TextView connValue;
     private TextView rttValue;
     private TextView statusPill;
+    private TextView orderStep1;
+    private TextView orderStep2;
     private TextView logView;
     private ScrollView logScroll;
 
@@ -136,6 +138,20 @@ public class MainActivity extends Activity {
         statusPill.setPadding(dp(12), dp(10), dp(12), dp(10));
         statusPill.setBackground(roundRect(CARD, dp(10), LINE));
         root.addView(statusPill, matchWidth(dp(8), dp(8), dp(8), dp(10)));
+
+        // 연결 순서 — 지금 해야 할 단계를 색으로 보여 준다(① 모드 선택 → ② 케이블).
+        LinearLayout order = new LinearLayout(this);
+        order.setOrientation(LinearLayout.VERTICAL);
+        order.setBackground(roundRect(CARD, dp(10), LINE));
+        order.setPadding(dp(14), dp(10), dp(14), dp(10));
+        TextView orderTitle = textView("연결 순서", 11, DIM, true);
+        order.addView(orderTitle);
+        orderStep1 = textView(UsbLink.ORDER_STEP1, 13, AMBER, true);
+        orderStep1.setPadding(0, dp(4), 0, dp(3));
+        orderStep2 = textView(UsbLink.ORDER_STEP2, 13, DIM, true);
+        order.addView(orderStep1);
+        order.addView(orderStep2);
+        root.addView(order, matchWidth(dp(2), dp(2), dp(2), dp(2)));
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -321,18 +337,31 @@ public class MainActivity extends Activity {
     private void refresh() {
         boolean running = UsbNetService.running;
         int mode = UsbNetService.mode;
+        boolean linked = running && !"미연결".equals(UsbNetService.usbStatus);
+
+        // 연결 순서 — 지금 해야 할 단계만 밝게.
+        if (!running) {
+            orderStep1.setTextColor(AMBER);
+            orderStep2.setTextColor(DIM);
+        } else if (!linked) {
+            orderStep1.setTextColor(GREEN);
+            orderStep2.setTextColor(AMBER);
+        } else {
+            orderStep1.setTextColor(GREEN);
+            orderStep2.setTextColor(GREEN);
+        }
 
         if (!running) {
-            statusPill.setText("●  대기 중");
+            statusPill.setText("●  대기 중 — " + UsbLink.ORDER_STEP1);
             statusPill.setTextColor(DIM);
-        } else if (!"미연결".equals(UsbNetService.usbStatus)) {
+        } else if (linked) {
             statusPill.setText("●  " + UsbNetService.usbStatus);
             statusPill.setTextColor(GREEN);
         } else if (mode == UsbNetService.ROLE_CLIENT) {
-            statusPill.setText("●  인터넷 받는 중 · USB 기다림");
+            statusPill.setText("●  인터넷 받는 중 · " + UsbLink.ORDER_STEP2 + " 하세요");
             statusPill.setTextColor(AMBER);
         } else {
-            statusPill.setText("●  인터넷 주는 중 · USB 기다림");
+            statusPill.setText("●  인터넷 주는 중 · " + UsbLink.ORDER_STEP2 + " 하세요");
             statusPill.setTextColor(AMBER);
         }
 

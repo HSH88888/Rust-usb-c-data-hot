@@ -113,5 +113,5 @@ pub extern "C" fn Java_com_hsh_usbnet_Native_udpOpen(_env: *mut c_void, _class: 
 
 #[no_mangle]
 pub extern "C" fn Java_com_hsh_usbnet_Native_version(_env: *mut c_void, _class: *mut c_void) -> i32 {
-    1_00_00
+    1_00_03
 }
