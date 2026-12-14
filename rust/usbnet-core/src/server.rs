@@ -18,6 +18,9 @@ use crate::log::Log;
 use crate::stats::Stats;
 use crate::util::fmt_ip;
 
+/// 한 프레임에 담는 최대 바이트(MTU 1500 - IP 20 - TCP 20 = 1460, 여유를 둔다).
+const MAX_CHUNK: usize = 1400;
+
 #[derive(Clone, Copy, Debug)]
 pub struct ServerConfig {
     pub connect_timeout: Duration,
@@ -257,8 +260,11 @@ impl Server {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if l2.send(msg::TCP_DATA, id, &buf[..n]).is_err() {
-                                return;
+                            // 프레임 하나가 USB MTU 를 넘지 않게 나눠 보낸다(잘림 방지).
+                            for chunk in buf[..n].chunks(MAX_CHUNK) {
+                                if l2.send(msg::TCP_DATA, id, chunk).is_err() {
+                                    return;
+                                }
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -337,6 +343,11 @@ impl Server {
                 match socket.recv(&mut buf) {
                     Ok(n) => {
                         last = Instant::now();
+                        if n > crate::frame::MAX_PAYLOAD {
+                            // TUN MTU 를 넘는 데이터그램은 받는 폰에 넣을 수 없다.
+                            log.line(&format!("UDP {}:{} — {}바이트 데이터그램이 너무 커서 버립니다", fmt_ip(dst), port, n));
+                            continue;
+                        }
                         if link.send(msg::UDP_DGRAM, id, &buf[..n]).is_err() {
                             break;
                         }

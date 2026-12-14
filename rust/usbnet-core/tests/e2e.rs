@@ -355,6 +355,39 @@ fn tcp_through_tunnel_echoes() {
 }
 
 #[test]
+fn tcp_bulk_transfer_is_not_truncated() {
+    // 서버 중계가 한 번에 16KB 씩 읽어도 프레임 상한에 잘리지 않아야 한다.
+    let (port, _srv) = tcp_echo_server();
+    let h = Harness::new();
+    let mut app = AppTcp::new(41002, [127, 0, 0, 1], port);
+    app.seq = 70_000;
+
+    h.send_packet(app.packet(tcpseg::SYN, &[]));
+    let synack = h.wait_tcp(app.local_port, app.remote_port);
+    app.ack = synack.seq.wrapping_add(1);
+    app.seq = app.seq.wrapping_add(1);
+    h.send_packet(app.packet(tcpseg::ACK, &[]));
+
+    // 40KB 를 MSS(1460) 이하로 나눠 보낸다.
+    let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    for chunk in payload.chunks(1400) {
+        h.send_packet(app.packet(tcpseg::ACK | tcpseg::PSH, chunk));
+        app.seq = app.seq.wrapping_add(chunk.len() as u32);
+    }
+
+    let mut got = Vec::new();
+    let mut guard = 0;
+    while got.len() < payload.len() && guard < 500 {
+        guard += 1;
+        let seg = h.wait_tcp(app.local_port, app.remote_port);
+        got.extend_from_slice(&seg.payload);
+        app.ack = seg.seq.wrapping_add(seg.payload.len() as u32);
+    }
+    assert_eq!(got.len(), payload.len(), "40KB 가 그대로 돌아와야 한다 (log: {})", h.log.joined());
+    assert_eq!(got, payload);
+}
+
+#[test]
 fn tcp_connect_failure_sends_rst() {
     // 아무도 듣지 않는 포트
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

@@ -70,6 +70,8 @@ impl Frame {
         }
     }
 
+    /// 인코딩한다. `payload` 가 [`MAX_PAYLOAD`] 를 넘으면 호출자가 나눠야 한다
+    /// (여기서는 안전하게 자르고 넘어간다 — 보내는 쪽에서 chunk 로 나누는 것이 정상 경로).
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.clear();
         out.reserve(HEADER_LEN + self.payload.len() + TRAILER_LEN);
