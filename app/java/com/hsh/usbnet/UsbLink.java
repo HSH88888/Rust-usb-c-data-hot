@@ -17,10 +17,12 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 
+import java.io.BufferedReader;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
@@ -86,6 +88,18 @@ public final class UsbLink {
     private String linkName = "";
     private int aoaTries;
 
+    // 연결 시도 가드 (아래 "중복 연결 방지" 절)
+    private static final int ST_IDLE = 0;
+    private static final int ST_CONNECTING = 1;
+    private static final int ST_UP = 2;
+    /** 로그 한 줄 최대 길이 — 줄바꿈 없이 흘러오는 출력에서 화면이 멈추지 않게 한다. */
+    private static final int LOG_LINE_MAX = 500;
+
+    private final Object stateLock = new Object();
+    private int state = ST_IDLE;
+    /** 권한 응답을 기다리는 대상 키(같은 대상에 두 번 요청하지 않는다). */
+    private String permKey;
+
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
@@ -101,7 +115,7 @@ public final class UsbLink {
                     UsbDevice dev = deviceOf(intent);
                     onNote("USB 기기 연결됨: " + describe(dev));
                     if (dev != null) {
-                        attachDevice(dev);
+                        tryAttachDevice(dev);
                     }
                     break;
                 }
@@ -119,7 +133,7 @@ public final class UsbLink {
                     UsbAccessory acc = accessoryOf(intent);
                     onNote("USB 액세서리 연결됨");
                     if (acc != null) {
-                        openAccessory(acc);
+                        tryOpenAccessory(acc);
                     } else {
                         // 인텐트에 액세서리가 실려 오지 않는 기기 — 목록에서 다시 찾는다.
                         connect();
@@ -207,6 +221,7 @@ public final class UsbLink {
             chan.close();
             chan = null;
         }
+        resetAttempt();
         if (nativeStarted) {
             Native.stop();
             nativeStarted = false;
@@ -252,45 +267,117 @@ public final class UsbLink {
         registered = false;
     }
 
+    // --- 중복 연결 방지 ---------------------------------------------------
+    //
+    // 같은 순간에 여러 경로로 연결 요청이 들어온다: 시스템 브로드캐스트
+    // (ACTION_USB_DEVICE_ATTACHED·ACTION_USB_ACCESSORY_ATTACHED), 액티비티의 connectUsb(),
+    // 서비스의 인텐트 전달, 그리고 AOA 전환 뒤 액세서리를 찾는 재시도 루프. 그대로 두면
+    // openAccessory()/openDevice() 가 두 번 열리고 AOA 전환이 두 번 요청되어
+    // 로그가 겹치고 바이트 펌프도 두 벌이 붙는다.
+    //
+    // 그래서 연결 시도는 beginAttempt() 하나를 통해서만 시작한다. 열기에 성공하면
+    // startPumps() 가 markUp(), 실패·포기·권한 대기면 endAttempt() 로 풀어 준다.
+
+    /** 연결 시도를 하나만 진행시킨다. 실행 중이 아니거나 이미 연결됐거나 시도 중이면 false. */
+    private boolean beginAttempt() {
+        synchronized (stateLock) {
+            if (!running || chan != null || state == ST_CONNECTING) {
+                return false;
+            }
+            state = ST_CONNECTING;
+            return true;
+        }
+    }
+
+    /** 바이트 펌프가 붙어 실제로 연결된 상태로 올린다. */
+    private void markUp() {
+        synchronized (stateLock) {
+            state = chan != null ? ST_UP : ST_IDLE;
+        }
+    }
+
+    /** 시도를 접는다 — 열기 실패·포기·권한 대기. 이미 연결됐으면 건드리지 않는다. */
+    private void endAttempt() {
+        synchronized (stateLock) {
+            if (chan == null) {
+                state = ST_IDLE;
+            }
+        }
+    }
+
+    /** 끊김·중지에서 상태와 권한 요청 기록을 함께 지운다. */
+    private void resetAttempt() {
+        synchronized (stateLock) {
+            state = ST_IDLE;
+            permKey = null;
+        }
+    }
+
+    /** 권한 응답을 기다리던 대상 기록을 지운다(다음 요청을 다시 보낼 수 있게). */
+    private void clearPermissionRequest() {
+        synchronized (stateLock) {
+            permKey = null;
+        }
+    }
+
+    /** 기기 인텐트로 들어온 연결 시도 — 이미 연결됐거나 다른 경로가 진행 중이면 무시한다. */
+    private void tryAttachDevice(UsbDevice dev) {
+        if (!beginAttempt()) {
+            return;
+        }
+        attachDevice(dev);
+    }
+
+    /** 액세서리 인텐트로 들어온 연결 시도 — 위와 같은 가드를 쓴다. */
+    private void tryOpenAccessory(UsbAccessory acc) {
+        if (!beginAttempt()) {
+            return;
+        }
+        openAccessory(acc);
+    }
+
     /** 지금 붙어 있는 USB 를 찾아 연결을 시도한다. */
     public void connect() {
-        if (!running || chan != null) {
-            return;
+        if (!beginAttempt()) {
+            return; // 이미 연결됐거나 다른 경로가 연결을 진행 중이다.
         }
-        // 1) 이 폰이 Device(액세서리)로 붙은 경우
-        UsbAccessory[] accs = null;
         try {
-            accs = usb.getAccessoryList();
-        } catch (Exception e) {
-            onNote("액세서리 목록 조회 실패: " + e);
-        }
-        if (accs != null && accs.length > 0) {
-            openAccessory(accs[0]);
-            return;
-        }
-        // 2) 이 폰이 Host 인 경우
-        Map<String, UsbDevice> devices = usb.getDeviceList();
-        UsbDevice plain = null;
-        for (UsbDevice dev : devices.values()) {
-            if (isAoaAccessory(dev)) {
-                attachDevice(dev);
+            // 1) 이 폰이 Device(액세서리)로 붙은 경우
+            UsbAccessory[] accs = null;
+            try {
+                accs = usb.getAccessoryList();
+            } catch (Exception e) {
+                onNote("액세서리 목록 조회 실패: " + e);
+            }
+            if (accs != null && accs.length > 0) {
+                openAccessory(accs[0]);
                 return;
             }
-            if (plain == null) {
-                plain = dev;
+            // 2) 이 폰이 Host 인 경우
+            Map<String, UsbDevice> devices = usb.getDeviceList();
+            UsbDevice plain = null;
+            for (UsbDevice dev : devices.values()) {
+                if (isAoaAccessory(dev)) {
+                    openBulk(dev);
+                    return;
+                }
+                if (plain == null) {
+                    plain = dev;
+                }
             }
+            if (plain != null) {
+                attachDevice(plain);
+                return;
+            }
+        } catch (RuntimeException e) {
+            onNote("USB 목록 조회 실패: " + e);
         }
-        if (plain != null) {
-            attachDevice(plain);
-            return;
-        }
+        endAttempt();
         setStatus("USB-C 케이블을 기다리는 중");
     }
 
+    /** beginAttempt() 를 이미 잡은 상태에서 기기 종류에 맞는 열기를 고른다. */
     private void attachDevice(UsbDevice dev) {
-        if (chan != null) {
-            return;
-        }
         if (isAoaAccessory(dev)) {
             openBulk(dev);
         } else {
@@ -310,6 +397,7 @@ public final class UsbLink {
 
     /** 권한 응답 인텐트를 확인하고, 허용된 경우에만 다시 연결한다. */
     private void onPermissionResult(Intent intent) {
+        clearPermissionRequest();
         boolean hasFlag = intent.hasExtra(UsbManager.EXTRA_PERMISSION_GRANTED);
         boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
         if (!hasFlag) {
@@ -352,13 +440,14 @@ public final class UsbLink {
     /** 상대 폰을 AOA 액세서리로 전환한다. */
     private void startAccessory(UsbDevice dev) {
         if (!usb.hasPermission(dev)) {
-            onNote("USB 권한을 요청합니다");
             requestPermission(dev, null);
+            endAttempt(); // 권한 응답이 오면 connect() 가 다시 시작한다.
             return;
         }
         UsbDeviceConnection conn = usb.openDevice(dev);
         if (conn == null) {
             onNote("USB 기기를 열 수 없습니다");
+            endAttempt();
             return;
         }
         try {
@@ -366,6 +455,7 @@ public final class UsbLink {
             onNote("상대 기기 AOA 프로토콜 " + proto + " (" + describe(dev) + ")");
             if (proto < 1) {
                 onNote("상대 기기가 AOA(액세서리) 모드를 지원하지 않습니다");
+                endAttempt();
                 return;
             }
             if (proto >= 2) {
@@ -412,18 +502,24 @@ public final class UsbLink {
 
     private void scanForAccessory(int attempt) {
         if (!running) {
+            endAttempt();
             return;
         }
         aoaTries = attempt;
-        for (UsbDevice dev : usb.getDeviceList().values()) {
-            if (isAoaAccessory(dev)) {
-                onNote("액세서리로 재열거됨: " + describe(dev));
-                openBulk(dev);
-                return;
+        try {
+            for (UsbDevice dev : usb.getDeviceList().values()) {
+                if (isAoaAccessory(dev)) {
+                    onNote("액세서리로 재열거됨: " + describe(dev));
+                    openBulk(dev);
+                    return;
+                }
             }
+        } catch (RuntimeException e) {
+            onNote("USB 목록 조회 실패: " + e);
         }
         if (attempt >= 20) {
             setStatus("상대 폰이 액세서리로 바뀌지 않았습니다");
+            endAttempt();
             return;
         }
         main.postDelayed(() -> scanForAccessory(attempt + 1), 250);
@@ -432,11 +528,13 @@ public final class UsbLink {
     private void openBulk(UsbDevice dev) {
         if (!usb.hasPermission(dev)) {
             requestPermission(dev, null);
+            endAttempt(); // 권한 응답이 오면 connect() 가 다시 시작한다.
             return;
         }
         UsbDeviceConnection conn = usb.openDevice(dev);
         if (conn == null) {
             onNote("액세서리 기기를 열 수 없습니다");
+            endAttempt();
             return;
         }
         for (int i = 0; i < dev.getInterfaceCount(); i++) {
@@ -458,6 +556,7 @@ public final class UsbLink {
                 if (!conn.claimInterface(intf, true)) {
                     onNote("USB 인터페이스를 점유하지 못했습니다");
                     conn.close();
+                    endAttempt();
                     return;
                 }
                 startPumps(new BulkChan(conn, in, out), "USB Host 로 연결됨");
@@ -466,15 +565,17 @@ public final class UsbLink {
         }
         conn.close();
         onNote("BULK IN/OUT 엔드포인트를 찾지 못했습니다");
+        endAttempt();
     }
 
     private void openAccessory(UsbAccessory acc) {
         if (chan != null) {
+            endAttempt();
             return;
         }
         if (!usb.hasPermission(acc)) {
-            onNote("액세서리 권한을 요청합니다");
             requestPermission(null, acc);
+            endAttempt(); // 권한 응답이 오면 connect() 가 다시 시작한다.
             return;
         }
         ParcelFileDescriptor pfd;
@@ -482,10 +583,12 @@ public final class UsbLink {
             pfd = usb.openAccessory(acc);
         } catch (Exception e) {
             onNote("액세서리 열기 실패: " + e);
+            endAttempt();
             return;
         }
         if (pfd == null) {
             onNote("액세서리를 열 수 없습니다");
+            endAttempt();
             return;
         }
         try {
@@ -496,10 +599,25 @@ public final class UsbLink {
         } catch (Exception e) {
             onNote("액세서리 스트림 열기 실패: " + e);
             closeQuietly(pfd);
+            endAttempt();
         }
     }
 
+    /**
+     * USB 권한을 요청한다. 같은 대상에 대해 이미 요청해 두고 응답을 기다리는 중이면
+     * 다시 보내지 않는다 — 액티비티·서비스·인텐트가 동시에 들어올 때 안내 로그와
+     * 시스템 권한 창이 두 번 뜨던 문제를 막는다.
+     */
     private void requestPermission(UsbDevice dev, UsbAccessory acc) {
+        String key = dev != null ? "D:" + describe(dev)
+                : acc != null ? "A:" + acc.getManufacturer() + "/" + acc.getModel() : null;
+        synchronized (stateLock) {
+            if (key != null && key.equals(permKey)) {
+                return; // 이미 응답을 기다리는 중 — 중복 요청하지 않는다.
+            }
+            permKey = key;
+        }
+        onNote(dev != null ? "USB 권한을 요청합니다" : "액세서리 권한을 요청합니다");
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 31) {
             flags |= PendingIntent.FLAG_MUTABLE;
@@ -522,6 +640,7 @@ public final class UsbLink {
 
     private void startPumps(UsbChan c, String how) {
         chan = c;
+        markUp();
         linkName = how;
         onNote(how);
         listener.onUsbUp(how);
@@ -588,6 +707,7 @@ public final class UsbLink {
             chan = null;
             c.close();
         }
+        resetAttempt(); // 다음에 케이블을 다시 꽂으면 새로 연결한다.
         linkName = "";
         onNote(reason);
         listener.onUsbDown(reason);
@@ -603,24 +723,28 @@ public final class UsbLink {
         listener.onNote(text);
     }
 
+    /**
+     * Rust 코어의 로그 파이프를 읽어 화면 로그에 붙인다.
+     *
+     * <p>예전에는 바이트를 하나씩 {@code (char) (buf[i] & 0xFF)} 로 올려 1바이트 문자로
+     * 취급했다. Rust 는 {@code println!} 으로 UTF-8 을 보내므로 한글 로그가 3바이트씩
+     * 깨져 나왔다. 지금은 파이프를 UTF-8 스트림으로 감싸 디코딩한다(멀티바이트 문자가
+     * 버퍼 경계에서 잘려도 InputStreamReader 가 이어 붙인다).</p>
+     */
     private void readLog(InputStream in) {
         Thread t = new Thread(() -> {
-            byte[] buf = new byte[4096];
-            StringBuilder sb = new StringBuilder();
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(in, StandardCharsets.UTF_8), 8192);
             try {
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    for (int i = 0; i < n; i++) {
-                        char c = (char) (buf[i] & 0xFF);
-                        if (c == '\n') {
-                            if (sb.length() > 0) {
-                                AppLog.add(sb.toString());
-                                sb.setLength(0);
-                            }
-                        } else if (sb.length() < 500) {
-                            sb.append(c);
-                        }
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (line.isEmpty()) {
+                        continue;
                     }
+                    if (line.length() > LOG_LINE_MAX) {
+                        line = line.substring(0, LOG_LINE_MAX);
+                    }
+                    AppLog.add(line);
                 }
             } catch (IOException ignored) {
             }

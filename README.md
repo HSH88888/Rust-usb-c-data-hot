@@ -56,7 +56,7 @@ Gradle 없이 `aapt2` + `javac` + `d8` + `apksigner` 로 만듭니다.
 
 ```sh
 # 필요: rustc(aarch64-linux-android 타깃), Android SDK build-tools 34, JDK 17, NDK 링커
-sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v1.0.1.apk
+sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v1.0.2.apk
 sh build.sh --no-rust    # 캐시된 .so 로 APK 만 다시
 ```
 
