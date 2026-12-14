@@ -101,9 +101,15 @@ public class MainActivity extends Activity {
         if (UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(intent.getAction())) {
             AppLog.add("USB-C 액세서리로 이 폰이 연결되었습니다");
             if (UsbNetService.running) {
-                Intent fwd = new Intent(this, UsbNetService.class);
-                fwd.setAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED);
-                startService(fwd);
+                try {
+                    Intent fwd = new Intent(this, UsbNetService.class);
+                    fwd.setAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED);
+                    startService(fwd);
+                } catch (Exception e) {
+                    // 서비스에 알리지 못해도 아래 connectUsb() 가 직접 붙인다.
+                    AppLog.add("서비스에 액세서리 연결을 전달하지 못했습니다: " + e);
+                }
+                UsbNetService.connectUsb();
             } else {
                 AppLog.add("모드를 고르면 이 연결로 바로 시작합니다");
             }

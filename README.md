@@ -17,6 +17,8 @@
 1. **USB-C 물리 계층** — 두 폰을 케이블로 이으면 한쪽이 USB Host, 다른 쪽이 Device 가 됩니다.
    * Host 인 폰은 AOA 2.0 컨트롤 전송(`51` get protocol, `52` send string, `53` start accessory)으로
      상대 폰을 **액세서리**로 전환하고, 재열거된 BULK IN/OUT 으로 바이트를 주고받습니다.
+     문자열은 규격대로 **UTF-8 + NUL** 로 보냅니다(설명자가 `accessory_filter.xml` 과 맞아야 상대 폰이 앱을 찾습니다).
+     재열거된 기기는 VID `18D1`, PID `2D00`~`2D05` 를 모두 액세서리로 인식합니다.
    * Device 인 폰은 `ACTION_USB_ACCESSORY_ATTACHED` 로 앱이 연결되면 `openAccessory()` 의
      파일 스트림을 씁니다.
    * 어느 쪽이 Host 가 되든 **같은 양방향 바이트 스트림** 하나로 추상화되어 Rust 코어에 들어갑니다.
@@ -54,7 +56,7 @@ Gradle 없이 `aapt2` + `javac` + `d8` + `apksigner` 로 만듭니다.
 
 ```sh
 # 필요: rustc(aarch64-linux-android 타깃), Android SDK build-tools 34, JDK 17, NDK 링커
-sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v1.0.0.apk
+sh build.sh              # Rust + Java + 서명된 APK  -> dist/RustUsbNet-v1.0.1.apk
 sh build.sh --no-rust    # 캐시된 .so 로 APK 만 다시
 ```
 

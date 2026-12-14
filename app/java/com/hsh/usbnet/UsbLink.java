@@ -22,6 +22,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 /**
@@ -50,8 +51,11 @@ public final class UsbLink {
     private static final int AOA_SEND_STRING = 52;
     private static final int AOA_START_ACCESSORY = 53;
     private static final int VID_GOOGLE = 0x18D1;
+    /** AOA 액세서리로 재열거된 구글 VID 제품 ID 대역: 2D00(액세서리) ~ 2D05. */
     private static final int PID_AOA = 0x2D00;
-    private static final int PID_AOA_ADB = 0x2D02;
+    /** 2D01 은 ADB 가 붙은 AOA 액세서리다(갤럭시가 이 값으로 붙는다). */
+    private static final int PID_AOA_ADB = 0x2D01;
+    private static final int PID_AOA_MAX = 0x2D05;
     private static final String MANUFACTURER = "HSH";
     private static final String MODEL = "RustUsbNet";
     private static final String DESCRIPTION = "Pure Rust USB Internet";
@@ -91,8 +95,7 @@ public final class UsbLink {
             }
             switch (action) {
                 case ACTION_PERMISSION:
-                    onNote("USB 권한 응답");
-                    connect();
+                    onPermissionResult(intent);
                     break;
                 case UsbManager.ACTION_USB_DEVICE_ATTACHED: {
                     UsbDevice dev = deviceOf(intent);
@@ -117,6 +120,9 @@ public final class UsbLink {
                     onNote("USB 액세서리 연결됨");
                     if (acc != null) {
                         openAccessory(acc);
+                    } else {
+                        // 인텐트에 액세서리가 실려 오지 않는 기기 — 목록에서 다시 찾는다.
+                        connect();
                     }
                     break;
                 }
@@ -298,7 +304,49 @@ public final class UsbLink {
         }
         int vid = dev.getVendorId();
         int pid = dev.getProductId();
-        return vid == VID_GOOGLE && (pid == PID_AOA || pid == PID_AOA_ADB || pid == 0x2D01);
+        // 갤럭시 등은 AOA 로 바뀌면 2D00 이 아니라 2D01(ADB)·2D02~2D05 로 붙기도 한다.
+        return vid == VID_GOOGLE && pid >= PID_AOA && pid <= PID_AOA_MAX;
+    }
+
+    /** 권한 응답 인텐트를 확인하고, 허용된 경우에만 다시 연결한다. */
+    private void onPermissionResult(Intent intent) {
+        boolean hasFlag = intent.hasExtra(UsbManager.EXTRA_PERMISSION_GRANTED);
+        boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+        if (!hasFlag) {
+            // 결과 플래그를 싣지 않는 기기도 있다 — 실제 권한 상태로 판단한다.
+            granted = anyPermissionGranted();
+        }
+        onNote((intent.hasExtra(UsbManager.EXTRA_PERMISSION_GRANTED)
+                ? "USB 권한 응답: "
+                : "USB 권한 응답(플래그 없음): ") + (granted ? "허용" : "거부"));
+        if (granted) {
+            connect();
+        } else {
+            setStatus("USB 권한이 거부되었습니다 — 케이블을 다시 꽂아 주세요");
+        }
+    }
+
+    private boolean anyPermissionGranted() {
+        try {
+            UsbAccessory[] accs = usb.getAccessoryList();
+            if (accs != null) {
+                for (UsbAccessory a : accs) {
+                    if (usb.hasPermission(a)) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            for (UsbDevice d : usb.getDeviceList().values()) {
+                if (usb.hasPermission(d)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
     }
 
     /** 상대 폰을 AOA 액세서리로 전환한다. */
@@ -344,14 +392,22 @@ public final class UsbLink {
         return -1;
     }
 
+    /**
+     * AOA 52(SEND_STRING). 규격은 UTF-8 + NUL 종료다.
+     *
+     * <p>예전 UTF-16LE 로 보내면 {@code "HSH\0"} 이 {@code 48 00 53 00 48 00 00 00} 이 되어,
+     * 상대 커널이 첫 NUL 에서 끊어 {@code "H"} 한 글자만 받는다. 그러면 액세서리 설명자가
+     * {@code accessory_filter.xml} 의 {@code manufacturer="HSH"} 와 맞지 않아, 상대 폰이
+     * "이 액세서리와 함께 쓸 앱이 없다(다른 앱을 연결하라)" 고 띄운다.</p>
+     */
     private void sendString(UsbDeviceConnection conn, int index, String value) {
-        byte[] data;
-        try {
-            data = (value + "\u0000").getBytes("UTF-16LE");
-        } catch (java.io.UnsupportedEncodingException e) {
-            return;
+        byte[] data = (value + "\u0000").getBytes(StandardCharsets.UTF_8);
+        int r = conn.controlTransfer(0x40, AOA_SEND_STRING, 0, index, data, data.length, 2000);
+        if (r < 0) {
+            onNote("AOA 문자열[" + index + "] \"" + value + "\" 전송 실패");
+        } else {
+            onNote("AOA 문자열[" + index + "] \"" + value + "\" 전송 (" + data.length + "바이트)");
         }
-        conn.controlTransfer(0x40, AOA_SEND_STRING, 0, index, data, data.length, 2000);
     }
 
     private void scanForAccessory(int attempt) {
@@ -487,6 +543,9 @@ public final class UsbLink {
                     }
                     out.write(buf, 0, n);
                     out.flush();
+                }
+                if (running && chan == c) {
+                    down("USB 수신 스트림이 닫혔습니다");
                 }
             } catch (IOException e) {
                 if (running && chan == c) {

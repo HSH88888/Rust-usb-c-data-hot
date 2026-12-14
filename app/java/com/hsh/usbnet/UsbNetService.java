@@ -35,13 +35,25 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     public static volatile String usbStatus = "미연결";
     public static volatile String lastError = "";
 
+    /** 화면이 USB 액세서리 연결을 알릴 때 쓰는 통로(같은 프로세스). */
+    private static volatile UsbNetService instance;
+
     private UsbLink link;
     private ParcelFileDescriptor vpn;
     private int role = ROLE_SERVER;
 
+    /** 액티비티에서 터널에 "USB 를 다시 찾아라"고 전달한다. */
+    public static void connectUsb() {
+        UsbNetService s = instance;
+        if (s != null && s.link != null) {
+            s.link.connect();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null && Build.VERSION.SDK_INT >= 26) {
             NotificationChannel ch = new NotificationChannel(
@@ -70,7 +82,11 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         if (UsbManager.ACTION_USB_ACCESSORY_ATTACHED.equals(action)) {
             AppLog.add("USB 액세서리 연결 — 터널을 엽니다");
             if (link != null) {
+                // 이미 도는 터널: 액세서리 스트림으로 바로 붙인다.
                 link.connect();
+            } else if (!running) {
+                AppLog.add("모드를 고르면 이 USB-C 연결로 바로 시작합니다");
+                updateNotification("USB-C 액세서리 연결됨 — 모드를 고르세요");
             }
             return START_NOT_STICKY;
         }
@@ -100,8 +116,9 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
         }
 
         link = new UsbLink(this, this);
-        link.begin(newRole, tunFd);
         running = true;
+        // 액세서리로 이미 붙어 있으면 begin() 안에서 connect() 가 바로 잡는다.
+        link.begin(newRole, tunFd);
         updateNotification(newRole == ROLE_CLIENT ? "인터넷 받는 중" : "인터넷 주는 중");
     }
 
@@ -163,6 +180,7 @@ public class UsbNetService extends VpnService implements UsbLink.Listener {
     @Override
     public void onDestroy() {
         shutdown(null);
+        instance = null;
         super.onDestroy();
     }
 
